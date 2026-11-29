@@ -1,33 +1,32 @@
-import json
 import os
+import json
 import time
-
-import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
 
 from database_and_engine import (
-    ARTIFACT_TAGS,
-    CHECKPOINT_LATE_MIN,
-    CRASH_START_MIN,
-    DB_NAME,
-    PATIENT_PROFILES,
-    SHIFT_MINUTES,
-    build_12h_shift_handoff,
-    build_shift_event_strip,
-    evaluate_bedside_context,
     generate_synthetic_telemetry,
-    is_in_care_mute_window,
     run_deltapulse_velocity_engine,
+    evaluate_bedside_context,
+    build_shift_event_strip,
+    build_12h_shift_handoff,
+    is_in_care_mute_window,
+    PATIENT_PROFILES,
+    ARTIFACT_TAGS,
+    DB_NAME,
+    SHIFT_MINUTES,
+    CRASH_START_MIN,
+    CHECKPOINT_LATE_MIN
 )
-from ml_benchmark import TOUCH_CHART_CONFIG, render_ml_benchmark_tab, run_multi_model_benchmark
+from ml_benchmark import run_multi_model_benchmark, render_ml_benchmark_tab, TOUCH_CHART_CONFIG
 
 st.set_page_config(
     page_title="DeltaPulse | 12-Bed ICU & RT Central Station",
     page_icon="⚡",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="collapsed"
 )
 
 
@@ -52,10 +51,6 @@ if "play_step" not in st.session_state:
     st.session_state.play_step = 5
 if "advance_tick" not in st.session_state:
     st.session_state.advance_tick = False
-if "tour_running" not in st.session_state:
-    st.session_state.tour_running = False
-if "tour_idx" not in st.session_state:
-    st.session_state.tour_idx = 0
 
 if st.session_state.advance_tick:
     st.session_state.advance_tick = False
@@ -63,7 +58,7 @@ if st.session_state.advance_tick:
         if st.session_state.selected_min < SHIFT_MINUTES - 1:
             st.session_state.selected_min = min(
                 SHIFT_MINUTES - 1,
-                st.session_state.selected_min + int(st.session_state.play_step),
+                st.session_state.selected_min + int(st.session_state.play_step)
             )
         else:
             st.session_state.is_playing = False
@@ -80,14 +75,18 @@ if "latched_eta_memory" not in st.session_state:
 
 def set_patient(pid: str):
     st.session_state.selected_pid = pid
-    st.session_state.tour_running = False
+
+
+def jump_to_minute(m: int):
+    st.session_state.is_playing = False
+    st.session_state.advance_tick = False
+    st.session_state.latched_eta_memory.pop(st.session_state.selected_pid, None)
+    st.session_state.selected_min = int(min(max(30, m), SHIFT_MINUTES - 1))
 
 
 def toggle_play():
     st.session_state.is_playing = not st.session_state.is_playing
     st.session_state.advance_tick = False
-    if st.session_state.is_playing:
-        st.session_state.tour_running = False
 
 
 top_h1, top_h2, top_h3 = st.columns([2.6, 1.0, 0.9])
@@ -98,8 +97,6 @@ with top_h3:
     if st.button("🔄 Reset Data", use_container_width=True):
         st.session_state.is_playing = False
         st.session_state.advance_tick = False
-        st.session_state.tour_running = False
-        st.session_state.tour_idx = 0
         st.session_state.latched_eta_memory = {}
         st.session_state.ack_logs = {}
         generate_synthetic_telemetry(DB_NAME)
@@ -119,34 +116,42 @@ else:
     c_cyan, c_purple, c_pink = "#38BDF8", "#A855F7", "#EC4899"
     plot_bg = "rgba(17, 24, 39, 0.60)"
 
-st.markdown(
-    f'<style>'
-    f'.stApp {{ background-color: {app_bg}; color: #F9FAFB; }}'
-    f'.stApp p, .stApp label, .stApp span {{ color: #F9FAFB; }}'
-    f'div.stButton > button, div[data-testid="stFormSubmitButton"] > button {{'
-    f'  background-color: #1F2937 !important; color: #F9FAFB !important;'
-    f'  border: 1px solid #374151 !important; border-radius: 8px !important; font-weight: 600 !important;'
-    f'}}'
-    f'div.stButton > button:hover, div[data-testid="stFormSubmitButton"] > button:hover {{'
-    f'  background-color: #374151 !important; border-color: {active_border} !important; color: #FFFFFF !important;'
-    f'}}'
-    f'div[data-testid="stMetricDelta"] > div {{ background-color: #1F2937 !important; padding: 2px 8px !important; border-radius: 999px !important; }}'
-    f'.bed-tile {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 10px; padding: 10px 12px; margin-bottom: 5px; }}'
-    f'.bed-active {{ border: 2px solid {active_border} !important; box-shadow: 0 0 12px {active_glow}; }}'
-    f'.vital-card {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 9px; padding: 12px 14px; margin-bottom: 10px; }}'
-    f'.status-normal {{ border-left: 5px solid {c_norm}; }}'
-    f'.status-drift {{ border-left: 5px solid {c_drift}; background-color: rgba(245, 158, 11, 0.07); }}'
-    f'.status-critical {{ border-left: 5px solid {c_crit}; background-color: rgba(239, 68, 68, 0.14); }}'
-    f'.vital-header {{ display: flex; justify-content: space-between; align-items: center; font-size: 0.80rem; color: #9CA3AF; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }}'
-    f'.vital-value {{ font-family: monospace; font-size: 1.78rem; font-weight: 800; color: #FFFFFF; margin: 4px 0; }}'
-    f'.vital-sub {{ font-size: 0.78rem; color: #D1D5DB; }}'
-    f'.pill-normal {{ background-color: rgba(16, 185, 129, 0.20); color: {c_norm}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}'
-    f'.pill-drift {{ background-color: rgba(245, 158, 11, 0.22); color: {c_drift}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}'
-    f'.pill-critical {{ background-color: rgba(239, 68, 68, 0.28); color: {c_crit}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}'
-    f'.pill-ack {{ background-color: rgba(56, 189, 248, 0.22); color: #38BDF8; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}'
-    f'</style>',
-    unsafe_allow_html=True,
-)
+st.markdown(f"""
+<style>
+    .stApp {{ background-color: {app_bg}; color: #F9FAFB; }}
+    .stApp p, .stApp label, .stApp span {{ color: #F9FAFB; }}
+    div.stButton > button, div[data-testid="stFormSubmitButton"] > button {{
+        background-color: #1F2937 !important;
+        color: #F9FAFB !important;
+        border: 1px solid #374151 !important;
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+    }}
+    div.stButton > button:hover, div[data-testid="stFormSubmitButton"] > button:hover {{
+        background-color: #374151 !important;
+        border-color: {active_border} !important;
+        color: #FFFFFF !important;
+    }}
+    div[data-testid="stMetricDelta"] > div {{
+        background-color: #1F2937 !important;
+        padding: 2px 8px !important;
+        border-radius: 999px !important;
+    }}
+    .bed-tile {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 10px; padding: 10px 12px; margin-bottom: 5px; }}
+    .bed-active {{ border: 2px solid {active_border} !important; box-shadow: 0 0 12px {active_glow}; }}
+    .vital-card {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 9px; padding: 12px 14px; margin-bottom: 10px; }}
+    .status-normal {{ border-left: 5px solid {c_norm}; }}
+    .status-drift {{ border-left: 5px solid {c_drift}; background-color: rgba(245, 158, 11, 0.07); }}
+    .status-critical {{ border-left: 5px solid {c_crit}; background-color: rgba(239, 68, 68, 0.14); }}
+    .vital-header {{ display: flex; justify-content: space-between; align-items: center; font-size: 0.80rem; color: #9CA3AF; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }}
+    .vital-value {{ font-family: monospace; font-size: 1.78rem; font-weight: 800; color: #FFFFFF; margin: 4px 0; }}
+    .vital-sub {{ font-size: 0.78rem; color: #D1D5DB; }}
+    .pill-normal {{ background-color: rgba(16, 185, 129, 0.20); color: {c_norm}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}
+    .pill-drift {{ background-color: rgba(245, 158, 11, 0.22); color: {c_drift}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}
+    .pill-critical {{ background-color: rgba(239, 68, 68, 0.28); color: {c_crit}; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}
+    .pill-ack {{ background-color: rgba(56, 189, 248, 0.22); color: #38BDF8; padding: 2px 8px; border-radius: 999px; font-size: 0.68rem; font-weight: 800; }}
+</style>
+""", unsafe_allow_html=True)
 
 current_min = st.session_state.selected_min
 snapshot_rows = {}
@@ -168,15 +173,15 @@ with pod_f1:
         "Unit Filter:",
         ["All 12 Beds", "Pod A (01–06)", "Pod B (07–12)", "🚨 Alerts Only"],
         horizontal=True,
-        label_visibility="collapsed",
+        label_visibility="collapsed"
     )
 with pod_f2:
     st.markdown(
-        f'<div style="text-align:right; font-size:0.90rem; padding-top:4px;">'
-        f'<span style="color:{c_crit}; font-weight:800;">🚨 {alert_count} Alert</span> &nbsp;•&nbsp; '
-        f'<span style="color:{c_drift}; font-weight:800;">🌀 {watch_count} Watch</span> &nbsp;•&nbsp; '
-        f'<span style="color:{c_norm}; font-weight:800;">🟢 {stable_count} Stable</span></div>',
-        unsafe_allow_html=True,
+        f"<div style='text-align:right; font-size:0.90rem; padding-top:4px;'>"
+        f"<span style='color:{c_crit}; font-weight:800;'>🚨 {alert_count} Alert</span> &nbsp;•&nbsp; "
+        f"<span style='color:{c_drift}; font-weight:800;'>🌀 {watch_count} Watch</span> &nbsp;•&nbsp; "
+        f"<span style='color:{c_norm}; font-weight:800;'>🟢 {stable_count} Stable</span></div>",
+        unsafe_allow_html=True
     )
 
 visible_pids = []
@@ -193,41 +198,34 @@ for pid, meta in PATIENT_PROFILES.items():
 def render_status_banner(kind: str, title: str, body_lines: list[str] | None = None) -> str:
     palette = {
         "success": ("#10B981", "rgba(16, 185, 129, 0.14)"),
-        "info": ("#38BDF8", "rgba(56, 189, 248, 0.14)"),
+        "info":    ("#38BDF8", "rgba(56, 189, 248, 0.14)"),
         "warning": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
-        "error": ("#EF4444", "rgba(239, 68, 68, 0.18)"),
+        "error":   ("#EF4444", "rgba(239, 68, 68, 0.18)"),
     }
     border_col, bg_col = palette.get(kind, ("#38BDF8", "#111827"))
     body_html = ""
     if body_lines:
         items = "".join(f"<div style='margin-top:4px; font-size:0.88rem; color:#F3F4F6;'>{line}</div>" for line in body_lines)
         body_html = f"<div style='margin-top:6px;'>{items}</div>"
-    return (
-        f'<div style="background-color:{bg_col}; border:1px solid #374151; border-left:5px solid {border_col}; '
-        f'border-radius:9px; padding:12px 14px; margin-bottom:12px; color:#FFFFFF;">'
-        f'<div style="font-weight:800; font-size:0.95rem; color:#FFFFFF;">{title}</div>'
-        f"{body_html}"
-        f"</div>"
-    )
+    return f"""
+    <div style="background-color:{bg_col}; border:1px solid #374151; border-left:5px solid {border_col};
+                border-radius:9px; padding:12px 14px; margin-bottom:12px; color:#FFFFFF;">
+        <div style="font-weight:800; font-size:0.95rem; color:#FFFFFF;">{title}</div>
+        {body_html}
+    </div>
+    """
 
 
 if not visible_pids:
-    st.markdown(
-        render_status_banner(
-            "info",
-            "ℹ️ No active alerts at this time",
-            ["Switch to <b>All 12 Beds</b> or run the <b>Scenario Tour</b> to Crash."],
-        ),
-        unsafe_allow_html=True,
-    )
+    st.markdown(render_status_banner("info", "ℹ️ No active alerts at this time", ["Switch to <b>All 12 Beds</b> or tap <b>🚨 Crash (06:05 AM)</b>."]), unsafe_allow_html=True)
 else:
     for row_start in range(0, len(visible_pids), 4):
-        row_pids = visible_pids[row_start : row_start + 4]
+        row_pids = visible_pids[row_start:row_start + 4]
         bed_cols = st.columns(4)
         for col_idx, pid in enumerate(row_pids):
             meta = PATIENT_PROFILES[pid]
             p_row = snapshot_rows[pid]
-            is_active = pid == st.session_state.selected_pid
+            is_active = (pid == st.session_state.selected_pid)
             active_cls = "bed-active" if is_active else ""
             ack_state = st.session_state.ack_logs.get(pid)
 
@@ -240,27 +238,29 @@ else:
             else:
                 badge_html = '<span class="pill-normal">🟢 STABLE</span>'
 
-            short_label = meta["name"].split("—")[1].strip() if "—" in meta["name"] else meta["name"]
+            short_label = meta["name"].split("—")[1].strip()
             with bed_cols[col_idx]:
                 st.markdown(
-                    f'<div class="bed-tile {active_cls}">'
-                    f'<div style="display:flex; justify-content:space-between; align-items:center;">'
-                    f'<strong style="font-size:0.90rem; color:#FFFFFF;">{meta["bed"]} • {pid}</strong>'
-                    f"{badge_html}"
-                    f"</div>"
-                    f'<div style="font-size:0.78rem; color:#9CA3AF; margin:3px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{short_label}</div>'
-                    f'<div style="font-family:monospace; font-size:0.82rem; color:#F3F4F6;">'
-                    f'RR:<b>{p_row["rr_clean"]}</b> | VTe:<b>{int(p_row["vte_clean"])}</b> | PIP:<b>{p_row["pip_clean"]}</b> | Risk:<b>{p_row["prob_random"]}%</b>'
-                    f"</div>"
-                    f"</div>",
-                    unsafe_allow_html=True,
+                    f"""
+                    <div class="bed-tile {active_cls}">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <strong style="font-size:0.90rem; color:#FFFFFF;">{meta['bed']} • {pid}</strong>
+                            {badge_html}
+                        </div>
+                        <div style="font-size:0.78rem; color:#9CA3AF; margin:3px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{short_label}</div>
+                        <div style="font-family:monospace; font-size:0.82rem; color:#F3F4F6;">
+                            RR:<b>{p_row['rr_clean']}</b> | VTe:<b>{int(p_row['vte_clean'])}</b> | PIP:<b>{p_row['pip_clean']}</b> | Risk:<b>{p_row['prob_random']}%</b>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
                 )
                 st.button(
                     f"{'✅ Viewing ' if is_active else 'Open '}{meta['bed']}",
                     key=f"btn_{pid}",
                     on_click=set_patient,
                     args=(pid,),
-                    use_container_width=True,
+                    use_container_width=True
                 )
 
 selected_pid = st.session_state.selected_pid
@@ -275,7 +275,7 @@ with st.container(border=True):
             "⏱️ 24-Hour Shift Timeline (07:00 AM – 06:59 AM)",
             min_value=30,
             max_value=SHIFT_MINUTES - 1,
-            key="selected_min",
+            key="selected_min"
         )
         current_row = df.iloc[selected_min]
         shift_clock = current_row["timestamp"].strftime("%I:%M %p")
@@ -286,60 +286,27 @@ with st.container(border=True):
             f"**{shift_badge}** • **{shift_clock}** ({shift_elapsed // 60}h {shift_elapsed % 60:02d}m into shift)"
         )
 
-        p_col1, p_col2 = st.columns([1.1, 1.1])
-        play_label = "⏸️ Pause" if st.session_state.is_playing else "▶️ Play Shift"
+        p_col1, p_col2, p_col3 = st.columns([1.1, 1.1, 1.2])
+        play_label = "⏸️ Pause" if st.session_state.is_playing else "▶️ Play"
         p_col1.button(play_label, on_click=toggle_play, use_container_width=True)
-        p_col2.selectbox(
+        speed_choice = p_col2.selectbox(
             "Speed",
             options=[1, 5, 15],
             format_func=lambda x: f"⏩ {x}m / tick",
             key="play_step",
-            label_visibility="collapsed",
+            label_visibility="collapsed"
         )
+        p_col3.button("🔄 07:30 AM", on_click=jump_to_minute, args=(30,), use_container_width=True)
 
     with ctrl2:
-        st.markdown("**🎬 Scenario Tour Playback**")
-        bed_crash_start = int(profile_meta.get("event_start", CRASH_START_MIN))
-        artifact_list = profile_meta.get("artifacts", [120])
-        artifact_target = int(min(max(30, artifact_list[0] + 1), SHIFT_MINUTES - 1))
-        coil_target = int(min(max(30, bed_crash_start - 10), SHIFT_MINUTES - 1))
-        crash_target = int(min(max(30, bed_crash_start + 65), SHIFT_MINUTES - 1))
-
-        scenario_stops = [
-            ("☀️ Morning (07:30)", 30),
-            (f"🌀 Coil (m{coil_target})", coil_target),
-            (f"🛡️ Spike (m{artifact_target})", artifact_target),
-            (f"🚨 Crash (m{crash_target})", crash_target),
-        ]
-        if st.session_state.tour_idx >= len(scenario_stops):
-            st.session_state.tour_idx = 0
-
-        t_col1, t_col2 = st.columns([1.45, 1.05])
-        with t_col1:
-            chosen_stop = st.selectbox(
-                "Scenario Stop",
-                options=[lbl for lbl, _ in scenario_stops],
-                index=st.session_state.tour_idx,
-                label_visibility="collapsed",
-            )
-            chosen_idx = [i for i, (lbl, _) in enumerate(scenario_stops) if lbl == chosen_stop][0]
-            if chosen_idx != st.session_state.tour_idx and not st.session_state.tour_running:
-                st.session_state.tour_idx = chosen_idx
-                st.session_state.selected_min = scenario_stops[chosen_idx][1]
-                st.session_state.is_playing = False
-                st.rerun()
-
-        with t_col2:
-            tour_btn_label = "⏹ Stop" if st.session_state.tour_running else "▶️ Tour"
-            if st.button(tour_btn_label, use_container_width=True):
-                st.session_state.tour_running = not st.session_state.tour_running
-                st.session_state.is_playing = False
-                if st.session_state.tour_running:
-                    st.session_state.selected_min = scenario_stops[st.session_state.tour_idx][1]
-                st.rerun()
-
-        active_stop_lbl, _ = scenario_stops[st.session_state.tour_idx]
-        st.caption(f"Stop {st.session_state.tour_idx + 1}/4: **{active_stop_lbl}**")
+        st.markdown("**⚡ Quick Jumps**")
+        artifact_target = profile_meta["artifacts"][0] + 1
+        b_row1_c1, b_row1_c2 = st.columns(2)
+        b_row1_c1.button("☀️ Morning (07:30)", on_click=jump_to_minute, args=(30,), use_container_width=True)
+        b_row1_c2.button("🌀 Coil (04:50 AM)", on_click=jump_to_minute, args=(CRASH_START_MIN - 10,), use_container_width=True)
+        b_row2_c1, b_row2_c2 = st.columns(2)
+        b_row2_c1.button(f"🛡️ Spike (m{artifact_target})", on_click=jump_to_minute, args=(artifact_target,), use_container_width=True)
+        b_row2_c2.button("🚨 Crash (06:05 AM)", on_click=jump_to_minute, args=(CHECKPOINT_LATE_MIN,), use_container_width=True)
 
     with ctrl3:
         beginner_mode = st.toggle("🩺 Plain-English Mode", value=True)
@@ -357,16 +324,7 @@ st.markdown(
 )
 
 
-def render_vital_card(
-    title: str,
-    value_str: str,
-    z_val: float,
-    vel_str: str,
-    base_mean: float,
-    unit: str,
-    beginner: bool,
-    invert_low: bool = False,
-) -> str:
+def render_vital_card(title: str, value_str: str, z_val: float, vel_str: str, base_mean: float, unit: str, beginner: bool, invert_low: bool = False):
     abs_z = abs(z_val) if pd.notna(z_val) else 0.0
     if invert_low:
         is_crit = z_val <= -2.0
@@ -382,45 +340,27 @@ def render_vital_card(
     else:
         card_cls, pill_cls, pill_txt = "status-normal", "pill-normal", "🟢 NORMAL" if beginner else f"{z_val:+g} SD"
 
-    sub_text = (
-        f"Baseline: <b>{base_mean} {unit}</b> • {vel_str}"
-        if beginner
-        else f"4h Mean: <b>{base_mean} {unit}</b> • {vel_str} • Z: <b>{z_val:+g} SD</b>"
-    )
-    return (
-        f'<div class="vital-card {card_cls}">'
-        f'<div class="vital-header"><span>{title}</span><span class="{pill_cls}">{pill_txt}</span></div>'
-        f'<div class="vital-value">{value_str}</div>'
-        f'<div class="vital-sub">{sub_text}</div>'
-        f"</div>"
-    )
+    sub_text = f"Baseline: <b>{base_mean} {unit}</b> • {vel_str}" if beginner else f"4h Mean: <b>{base_mean} {unit}</b> • {vel_str} • Z: <b>{z_val:+g} SD</b>"
+    return f"""
+    <div class="vital-card {card_cls}">
+        <div class="vital-header"><span>{title}</span><span class="{pill_cls}">{pill_txt}</span></div>
+        <div class="vital-value">{value_str}</div>
+        <div class="vital-sub">{sub_text}</div>
+    </div>
+    """
 
 
 left_col, right_col = st.columns([1.08, 1.42], gap="large")
 active_alerts = evaluate_bedside_context(current_row)
-suppressed_so_far = int(df.iloc[: selected_min + 1]["artifact_suppressed"].sum())
+suppressed_so_far = int(df.iloc[:selected_min + 1]["artifact_suppressed"].sum())
 patient_care_logs = st.session_state.care_logs.get(selected_pid, [])
 active_care_mute = is_in_care_mute_window(patient_care_logs, selected_min, window_mins=5)
 
 with left_col:
     if str(current_row.get("sqi_status", "GOOD")) == "CHECK PROBE":
-        st.markdown(
-            render_status_banner(
-                "warning",
-                f"📡 CHECK SPO₂ PROBE AT {shift_clock}",
-                ["Sudden sensor drop detected; holding last valid SpO₂ to prevent false alarm."],
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_status_banner("warning", f"📡 CHECK SPO₂ PROBE AT {shift_clock}", ["Sudden sensor drop detected; holding last valid SpO₂ to prevent false alarm."]), unsafe_allow_html=True)
     elif active_care_mute and current_row["pre_ehr_alert"]:
-        st.markdown(
-            render_status_banner(
-                "info",
-                f"🫁 EXPECTED CARE VARIANCE AT {shift_clock}",
-                [f"Active RT/airway care window: <b>{active_care_mute}</b> — alert held for 5 min."],
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_status_banner("info", f"🫁 EXPECTED CARE VARIANCE AT {shift_clock}", [f"Active RT/airway care window: <b>{active_care_mute}</b> — alert held for 5 min."]), unsafe_allow_html=True)
     elif current_row["pre_ehr_alert"] and active_alerts:
         lines = [f"• <b>{a['title']}:</b> {a['signal_read'].replace('`', '')}" for a in active_alerts]
         deduped_cues = list(dict.fromkeys(cue for a in active_alerts for cue in a["bedside_cues"]))
@@ -429,67 +369,22 @@ with left_col:
             lines.extend([f"→ {c}" for c in deduped_cues[:3]])
         st.markdown(render_status_banner("error", f"🚨 TREND ALERT AT {shift_clock}", lines), unsafe_allow_html=True)
 
+        # Closed-Loop Alert Acknowledgment & Escalation Bar
         ack_now = st.session_state.ack_logs.get(selected_pid)
         if ack_now:
-            st.markdown(
-                render_status_banner(
-                    "info",
-                    f"✅ Acknowledged ({ack_now['role']} • {ack_now['time_str']})",
-                    [f"Status: <b>{ack_now['status']}</b>"],
-                ),
-                unsafe_allow_html=True,
-            )
+            st.markdown(render_status_banner("info", f"✅ Acknowledged ({ack_now['role']} • {ack_now['time_str']})", [f"Status: <b>{ack_now['status']}</b>"]), unsafe_allow_html=True)
         ack_c1, ack_c2, ack_c3 = st.columns(3)
         if ack_c1.button("✅ Ack (RN)", key=f"ack_rn_{selected_pid}", use_container_width=True):
-            st.session_state.ack_logs[selected_pid] = {
-                "role": "RN",
-                "time_str": shift_clock,
-                "status": "At Bedside Assessing",
-            }
-            st.session_state.care_logs[selected_pid].append(
-                {
-                    "minute_index": int(selected_min),
-                    "time_str": shift_clock,
-                    "type": "Alert Ack",
-                    "category": "Closed-Loop",
-                    "label": "RN At Bedside",
-                    "detail": "Alert acknowledged by RN",
-                }
-            )
+            st.session_state.ack_logs[selected_pid] = {"role": "RN", "time_str": shift_clock, "status": "At Bedside Assessing"}
+            st.session_state.care_logs[selected_pid].append({"minute_index": int(selected_min), "time_str": shift_clock, "type": "Alert Ack", "category": "Closed-Loop", "label": "RN At Bedside", "detail": "Alert acknowledged by RN"})
             st.rerun()
         if ack_c2.button("🫁 Ack (RT)", key=f"ack_rt_{selected_pid}", use_container_width=True):
-            st.session_state.ack_logs[selected_pid] = {
-                "role": "RT",
-                "time_str": shift_clock,
-                "status": "RT Assessing Airway/Vent",
-            }
-            st.session_state.care_logs[selected_pid].append(
-                {
-                    "minute_index": int(selected_min),
-                    "time_str": shift_clock,
-                    "type": "Alert Ack",
-                    "category": "Closed-Loop",
-                    "label": "RT At Bedside",
-                    "detail": "Alert acknowledged by RT",
-                }
-            )
+            st.session_state.ack_logs[selected_pid] = {"role": "RT", "time_str": shift_clock, "status": "RT Assessing Airway/Vent"}
+            st.session_state.care_logs[selected_pid].append({"minute_index": int(selected_min), "time_str": shift_clock, "type": "Alert Ack", "category": "Closed-Loop", "label": "RT At Bedside", "detail": "Alert acknowledged by RT"})
             st.rerun()
         if ack_c3.button("📟 Escalate MD", key=f"esc_md_{selected_pid}", use_container_width=True):
-            st.session_state.ack_logs[selected_pid] = {
-                "role": "RN/RT",
-                "time_str": shift_clock,
-                "status": "Escalated to ICU MD",
-            }
-            st.session_state.care_logs[selected_pid].append(
-                {
-                    "minute_index": int(selected_min),
-                    "time_str": shift_clock,
-                    "type": "Escalation",
-                    "category": "Closed-Loop",
-                    "label": "Escalated to MD",
-                    "detail": "Provider notified of sustained trend breach",
-                }
-            )
+            st.session_state.ack_logs[selected_pid] = {"role": "RN/RT", "time_str": shift_clock, "status": "Escalated to ICU MD"}
+            st.session_state.care_logs[selected_pid].append({"minute_index": int(selected_min), "time_str": shift_clock, "type": "Escalation", "category": "Closed-Loop", "label": "Escalated to MD", "detail": "Provider notified of sustained trend breach"})
             st.rerun()
     elif bool(current_row.get("phys_squeeze_active", False)) and active_alerts:
         lines = [f"• <b>{a['title']}:</b> {a['signal_read'].replace('`', '')}" for a in active_alerts]
@@ -499,231 +394,58 @@ with left_col:
             lines.extend([f"→ {c}" for c in deduped_cues[:3]])
         st.markdown(render_status_banner("warning", f"🌀 PRE-BREAKOUT COIL AT {shift_clock}", lines), unsafe_allow_html=True)
     elif bool(current_row.get("artifact_suppressed", False)):
-        st.markdown(
-            render_status_banner(
-                "warning",
-                f"🛡️ CARE SPIKE FILTERED AT {shift_clock}",
-                ["Brief sensor blip damped by 5-minute median — false alarm prevented."],
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_status_banner("warning", f"🛡️ CARE SPIKE FILTERED AT {shift_clock}", ["Brief sensor blip damped by 5-minute median — false alarm prevented."]), unsafe_allow_html=True)
     else:
         st.markdown(render_status_banner("success", f"✅ STABLE AT {shift_clock} — Within Personal Baseline"), unsafe_allow_html=True)
 
     g_col1, g_col2 = st.columns(2)
     with g_col1:
-        st.markdown(
-            render_vital_card(
-                "Resp Rate & Min Vent",
-                f"{current_row['rr_clean']} bpm | {current_row['mv_clean']} L/m",
-                current_row["rr_zscore"],
-                f"RR {current_row['dRR_dt_30m']:+g}/30m",
-                current_row["rr_base_mean"],
-                "bpm",
-                beginner_mode,
-            ),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            render_vital_card(
-                "Peak Pressure (PIP)",
-                f"{current_row['pip_clean']} cmH₂O",
-                current_row["pip_zscore"],
-                f"{current_row['dPIP_dt_30m']:+g}/30m",
-                current_row["pip_base_mean"],
-                "cmH₂O",
-                beginner_mode,
-            ),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            render_vital_card(
-                "Blood Pressure (BP)",
-                f"{int(current_row['sbp_clean'])}/{int(current_row['dbp_clean'])}",
-                current_row["sbp_zscore"],
-                f"{current_row['dSBP_dt_30m']:+g}/30m",
-                current_row["sbp_base_mean"],
-                "mmHg",
-                beginner_mode,
-            ),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            render_vital_card(
-                "Heart Rate (HR)",
-                f"{current_row['hr_clean']} bpm",
-                current_row["hr_zscore"],
-                f"Raw: {current_row['hr']}",
-                current_row["hr_base_mean"],
-                "bpm",
-                beginner_mode,
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_vital_card("Resp Rate & Min Vent", f"{current_row['rr_clean']} bpm | {current_row['mv_clean']} L/m", current_row["rr_zscore"], f"RR {current_row['dRR_dt_30m']:+g}/30m", current_row["rr_base_mean"], "bpm", beginner_mode), unsafe_allow_html=True)
+        st.markdown(render_vital_card("Peak Pressure (PIP)", f"{current_row['pip_clean']} cmH₂O", current_row["pip_zscore"], f"{current_row['dPIP_dt_30m']:+g}/30m", current_row["pip_base_mean"], "cmH₂O", beginner_mode), unsafe_allow_html=True)
+        st.markdown(render_vital_card("Blood Pressure (BP)", f"{int(current_row['sbp_clean'])}/{int(current_row['dbp_clean'])}", current_row["sbp_zscore"], f"{current_row['dSBP_dt_30m']:+g}/30m", current_row["sbp_base_mean"], "mmHg", beginner_mode), unsafe_allow_html=True)
+        st.markdown(render_vital_card("Heart Rate (HR)", f"{current_row['hr_clean']} bpm", current_row["hr_zscore"], f"Raw: {current_row['hr']}", current_row["hr_base_mean"], "bpm", beginner_mode), unsafe_allow_html=True)
 
     with g_col2:
-        st.markdown(
-            render_vital_card(
-                "Exhaled VTe & RSBI",
-                f"{int(current_row['vte_clean'])} mL | RSBI {current_row['rsbi_clean']}",
-                current_row["vte_zscore"],
-                f"VTe {current_row['dVTe_dt_30m']:+g}/30m",
-                current_row["vte_base_mean"],
-                "mL",
-                beginner_mode,
-                invert_low=True,
-            ),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            render_vital_card(
-                "End-Tidal CO₂",
-                f"{current_row['etco2_clean']} mmHg",
-                current_row["etco2_zscore"],
-                f"{current_row['dEtCO2_dt_30m']:+g}/30m",
-                current_row["etco2_base_mean"],
-                "mmHg",
-                beginner_mode,
-            ),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            render_vital_card(
-                "Pulse Pressure",
-                f"{current_row['pulse_pressure_clean']} mmHg",
-                current_row["pulse_pressure_zscore"],
-                f"{current_row['dPP_dt_30m']:+g}/30m",
-                current_row["pulse_pressure_base_mean"],
-                "mmHg",
-                beginner_mode,
-                invert_low=True,
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_vital_card("Exhaled VTe & RSBI", f"{int(current_row['vte_clean'])} mL | RSBI {current_row['rsbi_clean']}", current_row["vte_zscore"], f"VTe {current_row['dVTe_dt_30m']:+g}/30m", current_row["vte_base_mean"], "mL", beginner_mode, invert_low=True), unsafe_allow_html=True)
+        st.markdown(render_vital_card("End-Tidal CO₂", f"{current_row['etco2_clean']} mmHg", current_row["etco2_zscore"], f"{current_row['dEtCO2_dt_30m']:+g}/30m", current_row["etco2_base_mean"], "mmHg", beginner_mode), unsafe_allow_html=True)
+        st.markdown(render_vital_card("Pulse Pressure", f"{current_row['pulse_pressure_clean']} mmHg", current_row["pulse_pressure_zscore"], f"{current_row['dPP_dt_30m']:+g}/30m", current_row["pulse_pressure_base_mean"], "mmHg", beginner_mode, invert_low=True), unsafe_allow_html=True)
 
         uo_z = (current_row["urine_output_clean"] - 45.0) / 8.0
         spo2_uo_z = min(uo_z, float(current_row["spo2_zscore"])) if pd.notna(current_row["spo2_zscore"]) else uo_z
 
-        st.markdown(
-            render_vital_card(
-                "SpO₂ (S/F) & Urine",
-                f"{current_row['spo2_clean']}% ({int(current_row['sf_ratio_clean'])}) | {int(current_row['urine_output_clean'])} mL/h",
-                spo2_uo_z,
-                f"Temp ΔT: {current_row['temp_gradient_clean']}°C",
-                48.0,
-                "mL/h",
-                beginner_mode,
-                invert_low=True,
-            ),
-            unsafe_allow_html=True,
-        )
+        st.markdown(render_vital_card("SpO₂ (S/F) & Urine", f"{current_row['spo2_clean']}% ({int(current_row['sf_ratio_clean'])}) | {int(current_row['urine_output_clean'])} mL/h", spo2_uo_z, f"Temp ΔT: {current_row['temp_gradient_clean']}°C", 48.0, "mL/h", beginner_mode, invert_low=True), unsafe_allow_html=True)
 
 with right_col:
-    window_df = df.iloc[max(0, selected_min - 120) : selected_min + 1].copy()
+    window_df = df.iloc[max(0, selected_min - 120):selected_min + 1].copy()
     r_tab1, r_tab2, r_tab3, r_tab4 = st.tabs(["🫁 Waveforms", "🎯 Z-Scores & Coil", "🧠 ML Forecast", "📝 Care & Med Log"])
 
     with r_tab1:
-        wf_c1, wf_c2 = st.columns([2.2, 1.0])
-        wf_c1.caption("👆 Drag with 1 finger to pan • Pinch to zoom • Double-tap to reset")
-        show_raw_overlay = wf_c2.toggle("Show raw spikes", value=True)
-
+        st.caption("👆 Drag with 1 finger to pan • Pinch to zoom • Double-tap to reset")
         fig_air = go.Figure()
-        if show_raw_overlay:
-            fig_air.add_trace(
-                go.Scatter(
-                    x=window_df["timestamp"],
-                    y=window_df["rr"],
-                    mode="lines",
-                    name="Raw RR",
-                    line=dict(color="rgba(156,163,175,0.45)", width=1.5, dash="dot"),
-                )
-            )
-        fig_air.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["rr_clean"],
-                mode="lines",
-                name="Clean RR",
-                line=dict(color=c_cyan, width=3),
-            )
-        )
-        if show_raw_overlay:
-            fig_air.add_trace(
-                go.Scatter(
-                    x=window_df["timestamp"],
-                    y=window_df["pip"],
-                    mode="lines",
-                    name="Raw PIP",
-                    line=dict(color="rgba(248,113,113,0.40)", width=1.5, dash="dot"),
-                )
-            )
-        fig_air.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["pip_clean"],
-                mode="lines",
-                name="Clean PIP",
-                line=dict(color=c_drift, width=3),
-            )
-        )
-        fig_air.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["rsbi_clean"],
-                mode="lines",
-                name="RSBI",
-                line=dict(color=c_pink, width=2, dash="dash"),
-            )
-        )
+        fig_air.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["rr"], mode="lines", name="Raw RR", line=dict(color="rgba(156,163,175,0.45)", width=1.5, dash="dot")))
+        fig_air.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["rr_clean"], mode="lines", name="Clean RR", line=dict(color=c_cyan, width=3)))
+        fig_air.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["pip"], mode="lines", name="Raw PIP", line=dict(color="rgba(248,113,113,0.40)", width=1.5, dash="dot")))
+        fig_air.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["pip_clean"], mode="lines", name="Clean PIP", line=dict(color=c_drift, width=3)))
+        fig_air.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["rsbi_clean"], mode="lines", name="RSBI", line=dict(color=c_pink, width=2, dash="dash")))
         fig_air.update_layout(
             title="Airway & Weaning Trends (RR, PIP & RSBI)",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor=plot_bg,
+            template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=plot_bg,
             dragmode="pan",
-            height=300,
-            margin=dict(l=10, r=10, t=36, b=52),
-            legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5),
+            height=300, margin=dict(l=10, r=10, t=36, b=52),
+            legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig_air, use_container_width=True, config=TOUCH_CHART_CONFIG)
 
         fig_hemo = go.Figure()
-        fig_hemo.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["sbp_clean"],
-                mode="lines",
-                name="Systolic BP",
-                line=dict(color=c_crit, width=2.5),
-            )
-        )
-        fig_hemo.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["etco2_clean"],
-                mode="lines",
-                name="EtCO₂",
-                line=dict(color=c_purple, width=2.5),
-            )
-        )
-        fig_hemo.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["pulse_pressure_clean"],
-                mode="lines",
-                name="Pulse Pressure",
-                line=dict(color=c_norm, width=2.5),
-            )
-        )
+        fig_hemo.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["sbp_clean"], mode="lines", name="Systolic BP", line=dict(color=c_crit, width=2.5)))
+        fig_hemo.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["etco2_clean"], mode="lines", name="EtCO₂", line=dict(color=c_purple, width=2.5)))
+        fig_hemo.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df["pulse_pressure_clean"], mode="lines", name="Pulse Pressure", line=dict(color=c_norm, width=2.5)))
         fig_hemo.update_layout(
             title="Perfusion & CO₂ Trends",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor=plot_bg,
+            template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=plot_bg,
             dragmode="pan",
-            height=290,
-            margin=dict(l=10, r=10, t=36, b=52),
-            legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5),
+            height=290, margin=dict(l=10, r=10, t=36, b=52),
+            legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig_hemo, use_container_width=True, config=TOUCH_CHART_CONFIG)
 
@@ -732,58 +454,29 @@ with right_col:
         fig_z.add_hrect(y0=-1.8, y1=1.8, fillcolor="rgba(16, 185, 129, 0.10)", line_width=0, annotation_text="Normal Zone")
         fig_z.add_hline(y=2.5, line_dash="dash", line_color=c_crit, annotation_text="+2.5 SD")
         fig_z.add_hline(y=-2.5, line_dash="dash", line_color=c_drift, annotation_text="-2.5 SD (VTe/PP)")
-        for col, label, color in [
-            ("rr_zscore", "RR", c_cyan),
-            ("pip_zscore", "PIP", c_drift),
-            ("vte_zscore", "VTe", "#34D399"),
-            ("etco2_zscore", "EtCO₂", c_purple),
-            ("sbp_zscore", "SBP", c_crit),
-            ("pulse_pressure_zscore", "Pulse Press", c_pink),
-        ]:
-            fig_z.add_trace(
-                go.Scatter(
-                    x=window_df["timestamp"],
-                    y=window_df[col],
-                    mode="lines",
-                    name=label,
-                    line=dict(color=color, width=2.2),
-                )
-            )
+        for col, label, color in [("rr_zscore", "RR", c_cyan), ("pip_zscore", "PIP", c_drift), ("vte_zscore", "VTe", "#34D399"), ("etco2_zscore", "EtCO₂", c_purple), ("sbp_zscore", "SBP", c_crit), ("pulse_pressure_zscore", "Pulse Press", c_pink)]:
+            fig_z.add_trace(go.Scatter(x=window_df["timestamp"], y=window_df[col], mode="lines", name=label, line=dict(color=color, width=2.2)))
         fig_z.update_layout(
             title="Personal Baseline Z-Scores (SD)",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor=plot_bg,
+            template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=plot_bg,
             dragmode="pan",
-            height=335,
-            margin=dict(l=10, r=10, t=36, b=62),
-            yaxis_title="Z-Score (SD)",
-            legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5),
+            height=335, margin=dict(l=10, r=10, t=36, b=62), yaxis_title="Z-Score (SD)",
+            legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig_z, use_container_width=True, config=TOUCH_CHART_CONFIG)
 
         fig_sq = go.Figure()
-        fig_sq.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df["phys_squeeze_score"],
-                mode="lines",
-                name="Coil Index (%)",
-                fill="tozeroy",
-                line=dict(color=c_drift, width=2.5),
-                fillcolor="rgba(245, 158, 11, 0.16)",
-            )
-        )
+        fig_sq.add_trace(go.Scatter(
+            x=window_df["timestamp"], y=window_df["phys_squeeze_score"],
+            mode="lines", name="Coil Index (%)", fill="tozeroy",
+            line=dict(color=c_drift, width=2.5), fillcolor="rgba(245, 158, 11, 0.16)"
+        ))
         fig_sq.add_hline(y=55.0, line_dash="dash", line_color=c_drift, annotation_text="55% Coil Watch")
         fig_sq.update_layout(
             title="Variability Coil Index (%)",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor=plot_bg,
+            template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=plot_bg,
             dragmode="pan",
-            height=215,
-            margin=dict(l=10, r=10, t=36, b=28),
-            yaxis=dict(range=[0, 100], title="Coil (%)"),
+            height=215, margin=dict(l=10, r=10, t=36, b=28), yaxis=dict(range=[0, 100], title="Coil (%)")
         )
         st.plotly_chart(fig_sq, use_container_width=True, config=TOUCH_CHART_CONFIG)
 
@@ -797,20 +490,18 @@ with right_col:
             note_input = nf_col1.text_input(
                 "Note",
                 placeholder="Type brief non-PHI note (e.g., thick white secretions suctioned)...",
-                label_visibility="collapsed",
+                label_visibility="collapsed"
             )
             save_clicked = nf_col2.form_submit_button("💾 Save Note", use_container_width=True)
             if save_clicked and note_input.strip():
-                st.session_state.care_logs[selected_pid].append(
-                    {
-                        "minute_index": int(selected_min),
-                        "time_str": shift_clock,
-                        "type": "Bedside Note",
-                        "category": "Clinical Note",
-                        "label": "Bedside Note",
-                        "detail": note_input.strip(),
-                    }
-                )
+                st.session_state.care_logs[selected_pid].append({
+                    "minute_index": int(selected_min),
+                    "time_str": shift_clock,
+                    "type": "Bedside Note",
+                    "category": "Clinical Note",
+                    "label": "Bedside Note",
+                    "detail": note_input.strip(),
+                })
                 st.rerun()
 
         tag_cols = st.columns(3)
@@ -819,16 +510,14 @@ with right_col:
                 st.caption(f"**{cat_name}**")
                 for tag_label in tags:
                     if st.button(f"+ {tag_label}", key=f"tag_{selected_pid}_{tag_label}", use_container_width=True):
-                        st.session_state.care_logs[selected_pid].append(
-                            {
-                                "minute_index": int(selected_min),
-                                "time_str": shift_clock,
-                                "type": "Care / Med Tag",
-                                "category": cat_name,
-                                "label": tag_label,
-                                "detail": cat_name,
-                            }
-                        )
+                        st.session_state.care_logs[selected_pid].append({
+                            "minute_index": int(selected_min),
+                            "time_str": shift_clock,
+                            "type": "Care / Med Tag",
+                            "category": cat_name,
+                            "label": tag_label,
+                            "detail": cat_name,
+                        })
                         st.rerun()
 
         h_strip1, h_strip2 = st.columns([3.0, 1.0])
@@ -842,7 +531,7 @@ with right_col:
             df,
             selected_min,
             st.session_state.care_logs[selected_pid],
-            med_events=profile_meta.get("med_events", []),
+            med_events=profile_meta.get("med_events", [])
         )
         if strip_df.empty:
             st.markdown(render_status_banner("info", "📝 No events or notes logged yet"), unsafe_allow_html=True)
@@ -853,7 +542,7 @@ with right_col:
         ehr_system = st.radio(
             "Select Output Format:",
             ["🫁 RT Vent Check", "🔄 12h Shift Handoff (SBAR)", "Epic (.dotphrase)", "Cerner (iView)", "HL7 FHIR JSON"],
-            horizontal=True,
+            horizontal=True
         )
         status_line = (
             f"🚨 TREND ALERT ACTIVE (ML Risk: {current_row['prob_random']}%)"
@@ -866,10 +555,7 @@ with right_col:
         )
         logged_tags_upto = [t for t in patient_care_logs if int(t["minute_index"]) <= selected_min]
         care_tag_summary = (
-            "; ".join(
-                f"{t['time_str']} {t['label']}: {t['detail']}" if t["label"] == "Bedside Note" else f"{t['time_str']} {t['label']}"
-                for t in logged_tags_upto[-5:]
-            )
+            "; ".join(f"{t['time_str']} {t['label']}: {t['detail']}" if t['label'] == 'Bedside Note' else f"{t['time_str']} {t['label']}" for t in logged_tags_upto[-5:])
             if logged_tags_upto
             else "None logged"
         )
@@ -931,13 +617,9 @@ with right_col:
                     "etco2_mmhg": float(current_row["etco2_clean"]),
                     "spo2_pct": float(current_row["spo2_clean"]),
                     "sf_ratio": float(current_row["sf_ratio_clean"]),
-                    "bp_mmhg": {
-                        "sbp": float(current_row["sbp_clean"]),
-                        "dbp": float(current_row["dbp_clean"]),
-                        "pp": float(current_row["pulse_pressure_clean"]),
-                    },
+                    "bp_mmhg": {"sbp": float(current_row["sbp_clean"]), "dbp": float(current_row["dbp_clean"]), "pp": float(current_row["pulse_pressure_clean"])},
                     "hr_bpm": float(current_row["hr_clean"]),
-                    "uo_ml_hr": float(current_row["urine_output_clean"]),
+                    "uo_ml_hr": float(current_row["urine_output_clean"])
                 },
                 "surveillance": {
                     "sqi_status": str(current_row.get("sqi_status", "GOOD")),
@@ -946,50 +628,14 @@ with right_col:
                     "coil_active": bool(current_row.get("phys_squeeze_active", False)),
                     "coil_pct": float(current_row["phys_squeeze_score"]),
                     "ml_risk_pct": float(current_row["prob_random"]),
-                    "care_log": [
-                        f"{t['time_str']} {t['label']}: {t['detail']}" if t["label"] == "Bedside Note" else f"{t['time_str']} {t['label']}"
-                        for t in logged_tags_upto[-5:]
-                    ],
-                },
+                    "care_log": [f"{t['time_str']} {t['label']}: {t['detail']}" if t['label'] == 'Bedside Note' else f"{t['time_str']} {t['label']}" for t in logged_tags_upto[-5:]]
+                }
             }
             st.code(json.dumps(fhir_bundle, indent=2), language="json")
 
 with st.expander("🔍 Raw Audit Data (Last 15 Min)", expanded=False):
-    st.dataframe(
-        window_df[
-            [
-                "timestamp",
-                "patient_id",
-                "rr_clean",
-                "vte_clean",
-                "rsbi_clean",
-                "pip_clean",
-                "etco2_clean",
-                "spo2_clean",
-                "sf_ratio_clean",
-                "sqi_status",
-                "prob_random",
-                "pre_ehr_alert",
-            ]
-        ]
-        .tail(15)
-        .sort_values("timestamp", ascending=False),
-        use_container_width=True,
-        hide_index=True,
-    )
+    st.dataframe(window_df[["timestamp", "patient_id", "rr_clean", "vte_clean", "rsbi_clean", "pip_clean", "etco2_clean", "spo2_clean", "sf_ratio_clean", "sqi_status", "prob_random", "pre_ehr_alert"]].tail(15).sort_values("timestamp", ascending=False), use_container_width=True, hide_index=True)
 
-# Scenario Tour Playback Loop
-if st.session_state.tour_running:
-    time.sleep(1.8)
-    if st.session_state.tour_idx + 1 < len(scenario_stops):
-        st.session_state.tour_idx += 1
-        st.session_state.selected_min = scenario_stops[st.session_state.tour_idx][1]
-        st.rerun()
-    else:
-        st.session_state.tour_running = False
-        st.rerun()
-
-# Live 24-Hour Clock Playback Loop
 if st.session_state.is_playing:
     if st.session_state.selected_min < SHIFT_MINUTES - 1:
         time.sleep(0.8)
