@@ -250,17 +250,19 @@ else:
                         <div style="font-size:0.78rem; color:#9CA3AF; margin:3px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{short_label}</div>
                         <div style="font-family:monospace; font-size:0.82rem; color:#F3F4F6;">
                             RR:<b>{p_row['rr_clean']}</b> | VTe:<b>{int(p_row['vte_clean'])}</b> | PIP:<b>{p_row['pip_clean']}</b> | Risk:<b>{p_row['prob_random']}%</b>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-                st.button(
-                    f"{'✅ Viewing ' if is_active else 'Open '}{meta['bed']}",
-                    key=f"btn_{pid}",
-                    on_click=set_patient,
-                    args=(pid,),
-                    use_container_width=True
+                     with ctrl2:
+        st.markdown("**🎬 Scenario Tour Playback**")
+        bed_crash_start = int(profile_meta.get("event_start", CRASH_START_MIN))
+        artifact_target = int(min(max(30, profile_meta["artifacts"][0] + 1), SHIFT_MINUTES - 1))
+        coil_target = int(min(max(30, bed_crash_start - 10), SHIFT_MINUTES - 1))
+        crash_target = int(min(max(30, bed_crash_start + 65), SHIFT_MINUTES - 1))
+
+        scenario_stops = [
+            ("☀️ Morning (07:30)", 30),
+            (f"🌀 Coil (m{coil_target})", coil_target),
+            (f"🛡️ Spike (m{artifact_target})", artifact_target),
+            (f"🚨 Crash (m{crash_target})", crash_target),
+        ]
                 )
 
 selected_pid = st.session_state.selected_pid
