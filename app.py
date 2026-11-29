@@ -349,7 +349,7 @@ def render_vital_card(title: str, value_str: str, z_val: float, vel_str: str, ba
         <div class="vital-value">{value_str}</div>
         <div class="vital-sub">{sub_text}</div>
     </div>
-    """
+    
 
 
 left_col, right_col = st.columns([1.08, 1.42], gap="large")
