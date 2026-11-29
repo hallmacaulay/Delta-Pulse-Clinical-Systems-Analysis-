@@ -332,3 +332,4 @@ def forecast_regression_trajectory(
         "proj_lower": proj_lower,
         "critical_threshold": critical_threshold,
     }
+    
