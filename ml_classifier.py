@@ -25,9 +25,9 @@ CLINICAL_FEATURE_LABELS = {
     "sbp_zscore": "Systolic BP Personal Z-Score (AD Radar)",
     "pip_zscore": "Peak Inspiratory Pressure (PIP) Z-Score",
     "dPIP_dt_30m": "PIP 30m Velocity (Airway Resistance)",
-    "etco2_zscore": "End-Tidal CO₂ (EtCO₂) Z-Score",
+    "etco2_zscore": "End-Tidal CO2 (EtCO2) Z-Score",
     "dEtCO2_dt_30m": "EtCO2 30m Velocity (Alveolar Vent)",
-    "temp_gradient_zscore": "Core-Peripheral Temp Gradient (ΔT) Z-Score",
+    "temp_gradient_zscore": "Core-Peripheral Temp Gradient (dT) Z-Score",
     "hr_zscore": "Heart Rate Personal Z-Score",
     "urine_output_clean": "Clean Hourly Urine Output (mL/hr)",
 }

@@ -723,7 +723,7 @@ def evaluate_bedside_context(row: pd.Series) -> list[dict]:
         elif float(row.get("rr_zscore", 0.0)) < -2.0 and float(row.get("etco2_zscore", 0.0)) > 2.5:
             alerts.append(
                 {
-                    "title": "Silent Hypoventilation / CO₂ Retention",
+                    "title": "Silent Hypoventilation / CO2 Retention",
                     "signal_read": f"EtCO2 {row['etco2_clean']} mmHg (Z {row['etco2_zscore']:+g}), RR {row['rr_clean']} bpm (Z {row['rr_zscore']:+g})",
                     "bedside_cues": [
                         "Assess level of consciousness, sedation depth, and spontaneous respiratory effort",
@@ -736,7 +736,7 @@ def evaluate_bedside_context(row: pd.Series) -> list[dict]:
             alerts.append(
                 {
                     "title": "Airway / Vent Mechanics Drift",
-                    "signal_read": f"PIP {row['pip_clean']} cmH2O (Z {row['pip_zscore']:+g}), EtCO2 {row['etco2_clean']} mmHg, ΔT {row['temp_gradient_clean']}°C",
+                    "signal_read": f"PIP {row['pip_clean']} cmH2O (Z {row['pip_zscore']:+g}), EtCO2 {row['etco2_clean']} mmHg, dT {row['temp_gradient_clean']} C",
                     "bedside_cues": [
                         "Check inline suction patency, secretions, and ETT/trach position",
                         "Inspect circuit tubing for kinks, condensation, or ventilator alarm limits",
@@ -849,17 +849,16 @@ def build_12h_shift_handoff(
     ][-4:]
     log_block = "; ".join(recent_logs) if recent_logs else "No extra bedside logs entered"
 
-    return (
-        f"SBAR HANDOFF | {profile_meta['bed']} ({row['patient_id']}) @ {clock_str}
-"
-        f"S: {profile_meta['name']} ({profile_meta['age_sex']}) — {profile_meta['diagnosis']}
-"
-        f"B: Vent {profile_meta['vent_mode']} | Lines: {profile_meta.get('line_status', 'Patent')}
-"
-        f"A: RR {row['rr_clean']} bpm (Z {row['rr_zscore']:+g}), PIP {row['pip_clean']} cmH2O, "
-        f"VTe {int(row['vte_clean'])} mL, EtCO2 {row['etco2_clean']} mmHg, SpO2 {row['spo2_clean']}%, "
-        f"BP {int(row['sbp_clean'])}/{int(row['dbp_clean'])} mmHg, HR {row['hr_clean']} bpm, "
-        f"UO {int(row['urine_output_clean'])} mL/h | Risk {row['prob_random']}% | Bedside Response: {response_txt}
-"
-        f"R: Reassess trend trajectory & airway/perfusion cues; recent log: {log_block}"
-    )
+    lines = [
+        f"SBAR HANDOFF | {profile_meta['bed']} ({row['patient_id']}) @ {clock_str}",
+        f"S: {profile_meta['name']} ({profile_meta['age_sex']}) — {profile_meta['diagnosis']}",
+        f"B: Vent {profile_meta['vent_mode']} | Lines: {profile_meta.get('line_status', 'Patent')}",
+        (
+            f"A: RR {row['rr_clean']} bpm (Z {row['rr_zscore']:+g}), PIP {row['pip_clean']} cmH2O, "
+            f"VTe {int(row['vte_clean'])} mL, EtCO2 {row['etco2_clean']} mmHg, SpO2 {row['spo2_clean']}%, "
+            f"BP {int(row['sbp_clean'])}/{int(row['dbp_clean'])} mmHg, HR {row['hr_clean']} bpm, "
+            f"UO {int(row['urine_output_clean'])} mL/h | Risk {row['prob_random']}% | Bedside Response: {response_txt}"
+        ),
+        f"R: Reassess trend trajectory & airway/perfusion cues; recent log: {log_block}",
+    ]
+    return "\n".join(lines)
