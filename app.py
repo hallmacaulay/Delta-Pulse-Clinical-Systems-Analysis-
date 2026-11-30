@@ -442,6 +442,8 @@ with left_col:
     elif current_row["pre_ehr_alert"] and active_alerts:
         lines = [f"• <b>{a['title']}:</b> {a['signal_read'].replace('`', '')}" for a in active_alerts]
         deduped_cues = list(dict.fromkeys(cue for a in active_alerts for cue in a["bedside_cues"]))
-        if beginner_mode and deduped_cues:
+                if beginner_mode and deduped_cues:
             lines.append("<div style='margin-top:6px; font-weight:700; color:#FCA5A5;'>🩺 Bedside Action Check:</div>")
-            lines.extend([f"→
+            lines.extend([f"→ {c}" for c in deduped_cues[:3]])
+                    
+            
