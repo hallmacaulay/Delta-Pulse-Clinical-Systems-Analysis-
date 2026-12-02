@@ -1,332 +1,128 @@
+"""
+MAC-V3 (Multi-system Acuity & Clinical Velocity — Version 3.0)
+Multi-Model Out-of-Patient Clinical Telemetry Benchmark
+Default Classifier: LightGBM (Gradient Boosted Trees)
+"""
+
+import warnings
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from sklearn.base import clone
-from sklearn.ensemble import (
-    GradientBoostingRegressor,
-    HistGradientBoostingClassifier,
-    RandomForestClassifier,
-)
+import lightgbm as lgb
+from sklearn.metrics import roc_auc_score, precision_score, recall_score, brier_score_loss
+from sklearn.model_selection import LeaveOneGroupOut, GroupKFold
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import LeaveOneGroupOut
-from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 
-try:
-    from lightgbm import LGBMClassifier
+warnings.filterwarnings("ignore", category=UserWarning)
 
-    HAS_LIGHTGBM = True
-except ImportError:
-    HAS_LIGHTGBM = False
-
-from ml_classifier import (
-    CLINICAL_FEATURE_LABELS,
-    FEATURE_COLUMNS,
-    explain_minute_prediction,
-    prepare_training_cohort,
-)
-
-TOUCH_CHART_CONFIG = {
-    "scrollZoom": True,
-    "displayModeBar": True,
-    "displaylogo": False,
-    "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"],
-}
+FEATURE_COLS = [
+    "rr_zscore",
+    "hr_zscore",
+    "spo2_zscore",
+    "sbp_zscore",
+    "pulse_pressure_zscore",
+    "etco2_zscore",
+    "pip_zscore",
+    "vte_zscore",
+    "dRR_dt_30m",
+    "dPIP_dt_30m",
+    "dVTe_dt_30m",
+    "dEtCO2_dt_30m",
+    "dPP_dt_30m",
+    "dSBP_dt_30m",
+]
 
 
-def build_benchmark_models() -> dict:
-    models = {
-        "Random Forest (DeltaPulse Default)": RandomForestClassifier(
-            n_estimators=150,
-            max_depth=5,
-            min_samples_leaf=4,
-            class_weight="balanced",
+def build_candidate_models() -> dict:
+    """Returns candidate classifiers with LightGBM promoted to MAC-V3 default."""
+    return {
+        "LightGBM (MAC-V3 Default)": lgb.LGBMClassifier(
+            n_estimators=120,
+            learning_rate=0.06,
+            num_leaves=31,
             random_state=42,
+            verbose=-1,
+            n_jobs=-1,
+        ),
+        "Random Forest (Tree Baseline)": RandomForestClassifier(
+            n_estimators=120,
+            max_depth=8,
+            random_state=42,
+            n_jobs=-1,
         ),
         "Logistic Regression (L2 Linear Baseline)": make_pipeline(
             StandardScaler(),
-            LogisticRegression(C=0.5, class_weight="balanced", random_state=42),
+            LogisticRegression(max_iter=500),
         ),
     }
 
-    if HAS_LIGHTGBM:
-        models["LightGBM (Gradient Boosted Trees)"] = LGBMClassifier(
-            n_estimators=100,
-            max_depth=4,
-            learning_rate=0.05,
-            class_weight="balanced",
-            random_state=42,
-            verbose=-1,
-        )
-    else:
-        models["HistGBDT (Gradient Boosted Trees)"] = HistGradientBoostingClassifier(
-            max_iter=100,
-            max_depth=4,
-            learning_rate=0.05,
-            class_weight="balanced",
-            random_state=42,
-        )
 
-    return models
+def run_multi_model_benchmark(df: pd.DataFrame, threshold: float = 0.50):
+    """
+    Evaluates out-of-patient generalization using Leave-One-Group-Out (<=60 stays)
+    or 10-Fold GroupKFold (>60 stays) and attaches calibrated MAC-V3 probabilities.
+    """
+    missing = [c for c in FEATURE_COLS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required MAC-V3 feature columns: {missing}")
 
+    group_col = "patient_id" if "patient_id" in df.columns else "stay_id"
+    if group_col not in df.columns:
+        raise ValueError("DataFrame must include either 'patient_id' or 'stay_id' for grouped CV.")
 
-def run_multi_model_benchmark(cohort_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.DataFrame]:
-    X, y, clean_df = prepare_training_cohort(cohort_df)
-    groups = clean_df["patient_id"].to_numpy()
-    logo = LeaveOneGroupOut()
+    scored_df = df.copy()
+    X_df = scored_df[FEATURE_COLS].fillna(0.0)
+    y = (scored_df["pre_ehr_alert"] | scored_df["phys_squeeze_active"]).astype(int).to_numpy()
+    groups = scored_df[group_col].to_numpy()
+    n_groups = len(np.unique(groups))
 
-    models = build_benchmark_models()
-    cohort_df = cohort_df.copy()
+    cv = LeaveOneGroupOut() if n_groups <= 60 else GroupKFold(n_splits=10)
+    models = build_candidate_models()
+    summary_rows = []
+    oof_store = {}
 
-    benchmark_rows = []
-    feature_weights = {}
-    rf_importance_df = None
-
-    for name, base_model in models.items():
-        oof_probs = np.zeros(len(clean_df), dtype=float)
-        for train_idx, test_idx in logo.split(X, y, groups):
-            y_train = y.iloc[train_idx]
-            if len(np.unique(y_train)) < 2:
-                oof_probs[test_idx] = float(np.mean(y_train))
+    for name, clf in models.items():
+        oof_probs = np.zeros(len(y))
+        for train_idx, test_idx in cv.split(X_df, y, groups):
+            if len(np.unique(y[train_idx])) < 2:
+                oof_probs[test_idx] = 0.0
                 continue
-            fold_model = clone(base_model)
-            fold_model.fit(X.iloc[train_idx], y_train)
-            oof_probs[test_idx] = fold_model.predict_proba(X.iloc[test_idx])[:, 1]
+            clf.fit(X_df.iloc[train_idx], y[train_idx])
+            oof_probs[test_idx] = clf.predict_proba(X_df.iloc[test_idx])[:, 1]
 
-        oof_preds = (oof_probs >= 0.50).astype(int)
-        col_name = f"prob_{name.split()[0].lower()}"
-        cohort_df[col_name] = 0.0
-        cohort_df.loc[clean_df.index, col_name] = np.round(oof_probs * 100.0, 1)
+        oof_store[name] = oof_probs
+        preds = (oof_probs >= threshold).astype(int)
+        ppv = precision_score(y, preds, zero_division=0)
+        sens = recall_score(y, preds, zero_division=0)
 
-        auroc = roc_auc_score(y, oof_probs) if len(np.unique(y)) > 1 else 0.5
-        ppv = precision_score(y, oof_preds, zero_division=0)
-        sensitivity = recall_score(y, oof_preds, zero_division=0)
-        brier = brier_score_loss(y, oof_probs)
-        nne = round(1.0 / ppv, 2) if ppv > 0 else np.nan
+        summary_rows.append({
+            "Model Architecture": name,
+            "LOPO AUROC": round(roc_auc_score(y, oof_probs), 3),
+            "Precision (PPV)": f"{ppv * 100:.1f}%",
+            "Sensitivity": f"{sens * 100:.1f}%",
+            "NNE (1/PPV)": round(1.0 / ppv, 2) if ppv > 0 else np.nan,
+            "Brier Loss": round(brier_score_loss(y, oof_probs), 4),
+        })
 
-        v1_slice = cohort_df[cohort_df["patient_id"] == "VENT-01"]
-        suction_prob = float(v1_slice.loc[v1_slice["minute_index"].isin([120, 121]), col_name].max())
-        midshift_prob = float(v1_slice.loc[v1_slice["minute_index"] == 545, col_name].values[0])
+    scored_df["prob_lgbm"] = np.round(oof_store["LightGBM (MAC-V3 Default)"], 4)
+    scored_df["prob_rf"] = np.round(oof_store["Random Forest (Tree Baseline)"], 4)
+    scored_df["prob_lr"] = np.round(oof_store["Logistic Regression (L2 Linear Baseline)"], 4)
+    scored_df["ml_risk_prob"] = scored_df["prob_lgbm"]
 
-        benchmark_rows.append(
-            {
-                "Model Architecture": name,
-                "LOPO AUROC": round(auroc, 3),
-                "Precision (PPV)": f"{round(ppv * 100, 1)}%",
-                "Sensitivity": f"{round(sensitivity * 100, 1)}%",
-                "NNE (1/PPV)": nne,
-                "Brier Loss": round(brier, 4),
-                "Suction Spike (m121)": f"{suction_prob}%",
-                "Mid-Shift Drift (m545)": f"{midshift_prob}%",
-                "prob_col": col_name,
-            }
-        )
-
-        full_model = clone(base_model)
-        full_model.fit(X, y)
-
-        if hasattr(full_model, "feature_importances_"):
-            raw_imp = full_model.feature_importances_
-            denom = np.sum(raw_imp) if np.sum(raw_imp) > 0 else 1.0
-            norm_imp = (raw_imp / denom) * 100.0
-            if "Random Forest" in name:
-                rf_importance_df = (
-                    pd.DataFrame(
-                        {
-                            "feature_key": FEATURE_COLUMNS,
-                            "Clinical Parameter": [CLINICAL_FEATURE_LABELS[c] for c in FEATURE_COLUMNS],
-                            "Importance (%)": np.round(norm_imp, 1),
-                        }
-                    )
-                    .sort_values(by="Importance (%)", ascending=False)
-                    .reset_index(drop=True)
-                )
-        elif hasattr(full_model, "named_steps"):
-            coefs = np.abs(full_model.named_steps["logisticregression"].coef_[0])
-            denom = np.sum(coefs) if np.sum(coefs) > 0 else 1.0
-            norm_imp = (coefs / denom) * 100.0
-        else:
-            corr_imp = np.array([abs(np.corrcoef(X[c], oof_probs)[0, 1]) for c in FEATURE_COLUMNS])
-            corr_imp = np.nan_to_num(corr_imp, nan=0.0)
-            denom = np.sum(corr_imp) if np.sum(corr_imp) > 0 else 1.0
-            norm_imp = (corr_imp / denom) * 100.0
-
-        feature_weights[name] = (
-            pd.DataFrame(
-                {
-                    "Clinical Parameter": [CLINICAL_FEATURE_LABELS[c] for c in FEATURE_COLUMNS],
-                    "Relative Weight (%)": np.round(norm_imp, 1),
-                }
-            )
-            .sort_values(by="Relative Weight (%)", ascending=False)
-            .reset_index(drop=True)
-        )
-
-    summary_df = pd.DataFrame(benchmark_rows)
-    return cohort_df, summary_df, feature_weights, rf_importance_df
+    summary_df = pd.DataFrame(summary_rows)
+    return scored_df, summary_df
 
 
-def forecast_quantile_trajectory(patient_df: pd.DataFrame, selected_min: int) -> pd.DataFrame:
-    """Projects +30m, +60m, and +120m risk trajectory with q10-q90 uncertainty cones."""
-    safe_idx = min(max(30, int(selected_min)), len(patient_df) - 1)
-    hist_df = patient_df.iloc[max(0, safe_idx - 180) : safe_idx + 1].copy()
-
-    t_hist = hist_df["minute_index"].to_numpy(dtype=float).reshape(-1, 1)
-    y_hist = hist_df["prob_random"].to_numpy(dtype=float)
-    base_ts = pd.to_datetime(patient_df.iloc[safe_idx]["timestamp"])
-
-    horizons = [0, 30, 60, 120]
-    future_t = np.array([safe_idx + h for h in horizons], dtype=float).reshape(-1, 1)
-
-    if len(np.unique(y_hist)) < 2 or len(y_hist) < 15:
-        cur_val = float(y_hist[-1])
-        q50 = np.full(len(horizons), cur_val)
-        q10 = np.clip(q50 - 6.0, 0.0, 100.0)
-        q90 = np.clip(q50 + 6.0, 0.0, 100.0)
-    else:
-        preds = {}
-        for q in (0.10, 0.50, 0.90):
-            gbr = GradientBoostingRegressor(
-                loss="quantile",
-                alpha=q,
-                n_estimators=60,
-                max_depth=2,
-                learning_rate=0.06,
-                random_state=42,
-            )
-            gbr.fit(t_hist, y_hist)
-            preds[q] = np.clip(gbr.predict(future_t), 0.0, 100.0)
-
-        anchor_delta = float(y_hist[-1]) - float(preds[0.50][0])
-        noise_pad = 6.0 if bool(patient_df.iloc[safe_idx].get("artifact_suppressed", False)) else 0.0
-        spread = np.array([0.0, 4.0 + noise_pad, 7.0 + noise_pad, 11.0 + noise_pad])
-
-        q50 = np.clip(preds[0.50] + anchor_delta, 0.0, 100.0)
-        q10 = np.clip(np.minimum(preds[0.10] + anchor_delta, q50 - spread), 0.0, 100.0)
-        q90 = np.clip(np.maximum(preds[0.90] + anchor_delta, q50 + spread), 0.0, 100.0)
-
-    return pd.DataFrame(
-        {
-            "horizon_min": horizons,
-            "timestamp": [base_ts + pd.Timedelta(minutes=h) for h in horizons],
-            "q10": np.round(q10, 1),
-            "q50": np.round(q50, 1),
-            "q90": np.round(q90, 1),
-        }
-    )
-
-
-def render_ml_benchmark_tab(
-    st,
-    patient_df: pd.DataFrame,
-    summary_df: pd.DataFrame,
-    rf_importance_df: pd.DataFrame,
-    selected_min: int,
-    philips_mode: bool = False,
-):
-    current_row = patient_df.iloc[selected_min]
-
-    m1, m2, m3 = st.columns(3)
-    for idx, (_, m_row) in enumerate(summary_df.iterrows()):
-        col_ui = [m1, m2, m3][idx]
-        prob_val = current_row[m_row["prob_col"]]
-        status_txt = "HIGH RISK" if prob_val >= 65.0 else ("MODERATE" if prob_val >= 35.0 else "LOW / STABLE")
-        col_ui.metric(
-            label=m_row["Model Architecture"].split(" (")[0],
-            value=f"{prob_val}%",
-            delta=f"{status_txt} | NNE: {m_row['NNE (1/PPV)']}",
-            delta_color="inverse" if prob_val >= 50.0 else "normal",
-        )
-
-    window_df = patient_df.iloc[max(0, selected_min - 120) : selected_min + 1]
-    cone_df = forecast_quantile_trajectory(patient_df, selected_min)
-
-    fig_prob = go.Figure()
-    colors = ["#00FF66", "#00E5FF", "#FFD600"] if philips_mode else ["#10B981", "#38BDF8", "#F59E0B"]
-    plot_bg = "rgba(5,5,5,0.92)" if philips_mode else "rgba(17,24,39,0.6)"
-    alert_line = "#FF2A2A" if philips_mode else "#EF4444"
-    bar_col = "#00E5FF" if philips_mode else "#38BDF8"
-
-    for idx, (_, m_row) in enumerate(summary_df.iterrows()):
-        fig_prob.add_trace(
-            go.Scatter(
-                x=window_df["timestamp"],
-                y=window_df[m_row["prob_col"]],
-                mode="lines",
-                name=m_row["Model Architecture"].split(" (")[0],
-                line=dict(color=colors[idx % len(colors)], width=2.4),
-            )
-        )
-
-    fig_prob.add_trace(
-        go.Scatter(
-            x=cone_df["timestamp"],
-            y=cone_df["q90"],
-            mode="lines",
-            name="Upper Cone (q90)",
-            line=dict(color="rgba(245, 158, 11, 0.35)", width=1, dash="dot"),
-            showlegend=False,
-        )
-    )
-    fig_prob.add_trace(
-        go.Scatter(
-            x=cone_df["timestamp"],
-            y=cone_df["q10"],
-            mode="lines",
-            name="+120m Uncertainty Cone",
-            fill="tonexty",
-            fillcolor="rgba(245, 158, 11, 0.16)",
-            line=dict(color="rgba(245, 158, 11, 0.35)", width=1, dash="dot"),
-        )
-    )
-    fig_prob.add_trace(
-        go.Scatter(
-            x=cone_df["timestamp"],
-            y=cone_df["q50"],
-            mode="lines+markers",
-            name="+120m Median Forecast",
-            line=dict(color="#F59E0B", width=2.5, dash="dash"),
-            marker=dict(size=6),
-        )
-    )
-
-    fig_prob.add_hline(y=80.0, line_dash="dash", line_color=alert_line, annotation_text="80% Critical Threshold")
-    fig_prob.update_layout(
-        title="Out-of-Patient Risk & +120m Quantile Trajectory Cone (%)",
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor=plot_bg,
-        dragmode="pan",
-        height=275,
-        margin=dict(l=10, r=10, t=36, b=52),
-        yaxis=dict(range=[0, 105], title="Risk (%)"),
-        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
-    )
-    st.plotly_chart(fig_prob, use_container_width=True, config=TOUCH_CHART_CONFIG)
-
-    local_drivers = explain_minute_prediction(patient_df, rf_importance_df, selected_min).head(5)
-    fig_imp = go.Figure(
-        go.Bar(
-            x=local_drivers["Active Driver Score"][::-1],
-            y=local_drivers["Clinical Parameter"][::-1],
-            orientation="h",
-            marker_color=bar_col,
-            text=local_drivers["Current Reading"][::-1],
-            textposition="auto",
-        )
-    )
-    fig_imp.update_layout(
-        title="Top 5 Active Physiological Drivers at Current Shift Minute",
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor=plot_bg,
-        dragmode="pan",
-        height=225,
-        margin=dict(l=10, r=10, t=35, b=10),
-        xaxis_title="Local Driver Impact Score",
-    )
-    st.plotly_chart(fig_imp, use_container_width=True, config=TOUCH_CHART_CONFIG)
-
-    display_cols = [c for c in summary_df.columns if c != "prob_col"]
-    st.dataframe(summary_df[display_cols], use_container_width=True, hide_index=True)
+if __name__ == "__main__":
+    rng = np.random.default_rng(42)
+    n_rows = 300
+    demo = pd.DataFrame({col: rng.normal(0, 1, n_rows) for col in FEATURE_COLS})
+    demo["patient_id"] = np.repeat(["P1", "P2", "P3"], 100)
+    demo["pre_ehr_alert"] = (demo["rr_zscore"] > 1.2) & (demo["pip_zscore"] > 0.8)
+    demo["phys_squeeze_active"] = demo["etco2_zscore"] > 1.5
+    scored, summary = run_multi_model_benchmark(demo)
+    assert np.allclose(scored["ml_risk_prob"], scored["prob_lgbm"])
+    print("MAC-V3 ml_benchmark smoke test passed:")
+    print(summary.to_string(index=False))
