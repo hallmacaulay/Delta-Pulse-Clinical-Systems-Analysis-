@@ -1,4 +1,4 @@
-# MAC-V3 — Multi-System Acuity & Clinical Velocity (Version 3.0)
+# MAC-V3 — Multi-System Acuity & Clinical Velocity
 
 **MAC-V3** is a patient-calibrated clinical telemetry and early deterioration surveillance engine built for mechanically ventilated ICU and surgical patients. Instead of static, one-size-fits-all monitor limits that drive clinical alarm fatigue, MAC-V3 continuously learns each patient's personal 4-hour rolling baseline, filters out routine bedside nursing care artifacts (suctioning, turning, temporary SpO2 probe drops), and tracks multi-vital velocity shifts over 30-minute windows.
 
